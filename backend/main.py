@@ -77,7 +77,7 @@ async def reconciliation():
 # Local hardware test page. No financial writes.
 from fastapi.responses import HTMLResponse
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
-import threading, time
+import threading, time, uuid
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1","localhost"])
 drawer_lock = threading.Lock()
 drawer_state = {"phase":"idle"}
@@ -132,7 +132,7 @@ def drawer_test(request: Request):
     if not drawer_lock.acquire(blocking=False):
         raise HTTPException(409,"Drawer busy")
     drawer_state.clear()
-    drawer_state["phase"]="opening"
+    drawer_state.update(phase="opening", cycle_id=uuid.uuid4().hex)
     threading.Thread(target=hardware_cycle,daemon=True).start()
     return dict(drawer_state)
 
