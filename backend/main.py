@@ -146,3 +146,8 @@ def hardware_page():
 const b=document.getElementById('b'),s=document.getElementById('s');
 b.onclick=async()=>{b.disabled=true;try{const r=await fetch('/api/drawer/test',{method:'POST',headers:{'X-Home-Cash':'test'}});if(!r.ok)throw Error(await r.text());while(true){const q=await fetch('/api/drawer/test',{cache:'no-store'});if(!q.ok)throw Error('Status unavailable');const v=await q.json();s.textContent=({opening:'Opening drawer...',open:'Drawer open — close when ready',complete:'Drawer closed — test complete',error:v.error})[v.phase]||v.phase;if(v.phase==='complete'||v.phase==='error')break;await new Promise(r=>setTimeout(r,300));}}catch(e){s.textContent=e.message}finally{b.disabled=false}};
 </script></body></html>"""
+
+from fastapi.responses import FileResponse
+@app.get("/")
+def local_demo():
+    return FileResponse(Path(__file__).resolve().parent.parent / "index.html", headers={"Cache-Control":"no-store"})
