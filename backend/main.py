@@ -102,7 +102,7 @@ def hardware_cycle():
         d.send_feature_report([0,1,1])
         seen=False
         n=0
-        deadline=time.monotonic()+120
+        deadline=time.monotonic()+600
         while time.monotonic()<deadline:
             s=status()
             if s==1:
