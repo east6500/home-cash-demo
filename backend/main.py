@@ -73,3 +73,76 @@ async def reconciliation():
     balance = inventory()["balance_cents"]
     ynab_balance = data["account"]["balance"]
     return {"drawer_cents":balance,"ynab_milliunits":ynab_balance,"difference_milliunits":balance*10-ynab_balance}
+
+# Local hardware test page. No financial writes.
+from fastapi.responses import HTMLResponse
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
+import threading, time
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1","localhost"])
+drawer_lock = threading.Lock()
+drawer_state = {"phase":"idle"}
+
+def hardware_cycle():
+    d = None
+    try:
+        import hid
+        d = hid.device()
+        d.open(0x07c5,0x0500)
+        def status():
+            d.send_feature_report([0,0,0])
+            a=d.read(64,500)
+            return a[0] if a and a[0] in (1,2) else None
+        n=0
+        deadline=time.monotonic()+5
+        while time.monotonic()<deadline:
+            n=n+1 if status()==2 else 0
+            if n>=3: break
+            time.sleep(.2)
+        else: raise RuntimeError("Drawer not confirmed closed")
+        d.send_feature_report([0,1,1])
+        seen=False
+        n=0
+        deadline=time.monotonic()+120
+        while time.monotonic()<deadline:
+            s=status()
+            if s==1:
+                seen=True
+                n=0
+                drawer_state["phase"]="open"
+            elif s==2 and seen:
+                n+=1
+                if n>=3:
+                    drawer_state["phase"]="complete"
+                    return
+            else: n=0
+            time.sleep(.2)
+        raise RuntimeError("Drawer cycle timed out")
+    except Exception as e:
+        drawer_state.update(phase="error",error=str(e))
+    finally:
+        try:
+            if d is not None: d.close()
+        finally: drawer_lock.release()
+
+from fastapi import Request
+@app.post("/api/drawer/test")
+def drawer_test(request: Request):
+    if request.headers.get("origin") not in ("http://127.0.0.1:8000","http://localhost:8000") or request.headers.get("x-home-cash")!="test":
+        raise HTTPException(403,"Local test page required")
+    if not drawer_lock.acquire(blocking=False):
+        raise HTTPException(409,"Drawer busy")
+    drawer_state.clear()
+    drawer_state["phase"]="opening"
+    threading.Thread(target=hardware_cycle,daemon=True).start()
+    return dict(drawer_state)
+
+@app.get("/api/drawer/test")
+def drawer_test_status():
+    return dict(drawer_state)
+
+@app.get("/hardware-test",response_class=HTMLResponse)
+def hardware_page():
+    return """<!doctype html><html><meta name="viewport" content="width=device-width, initial-scale=1"><title>Home Cash Hardware Test</title><body style="font:20px system-ui;max-width:480px;margin:60px auto;padding:20px"><h1>Home Cash</h1><p>Physical drawer test — no cash or YNAB transactions.</p><button id="b" style="background:#168544;color:white;padding:20px;border:0;border-radius:12px;width:100%;font:inherit">Open Cash Drawer</button><h2 id="s">Ready</h2><script>
+const b=document.getElementById('b'),s=document.getElementById('s');
+b.onclick=async()=>{b.disabled=true;try{const r=await fetch('/api/drawer/test',{method:'POST',headers:{'X-Home-Cash':'test'}});if(!r.ok)throw Error(await r.text());while(true){const q=await fetch('/api/drawer/test',{cache:'no-store'});if(!q.ok)throw Error('Status unavailable');const v=await q.json();s.textContent=({opening:'Opening drawer...',open:'Drawer open — close when ready',complete:'Drawer closed — test complete',error:v.error})[v.phase]||v.phase;if(v.phase==='complete'||v.phase==='error')break;await new Promise(r=>setTimeout(r,300));}}catch(e){s.textContent=e.message}finally{b.disabled=false}};
+</script></body></html>"""
