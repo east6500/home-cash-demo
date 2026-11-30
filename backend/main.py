@@ -22,6 +22,9 @@ with closing(connect()) as c, c:
 async def ynab(path):
     token = os.environ.get("YNAB_TOKEN")
     if not token:
+        try: token = (Path.home()/".home-cash-ynab-token").read_text().strip()
+        except OSError: pass
+    if not token:
         raise HTTPException(503, "YNAB token not configured")
     async with httpx.AsyncClient(timeout=20) as client:
         try:
@@ -42,20 +45,20 @@ async def budgets():
     return [{"id":b["id"],"name":b["name"]} for b in data["budgets"]]
 
 @app.get("/api/ynab/accounts")
-async def accounts():
-    budget = os.environ.get("YNAB_BUDGET_ID")
+async def accounts(budget: uuid.UUID = None):
+    budget = str(budget) if budget else os.environ.get("YNAB_BUDGET_ID")
     if not budget:
         raise HTTPException(503,"Budget not configured")
     data = await ynab("budgets/"+budget+"/accounts")
     return [{"id":a["id"],"name":a["name"],"type":a["type"],"balance_milliunits":a["balance"]} for a in data["accounts"] if not a["closed"] and not a["deleted"]]
 
 @app.get("/api/ynab/categories")
-async def categories():
-    budget = os.environ.get("YNAB_BUDGET_ID")
+async def categories(budget: uuid.UUID = None):
+    budget = str(budget) if budget else os.environ.get("YNAB_BUDGET_ID")
     if not budget:
         raise HTTPException(503,"Budget not configured")
     data = await ynab("budgets/"+budget+"/categories")
-    return [{"name":g["name"],"categories":[{"id":a["id"],"name":a["name"]} for a in g["categories"] if not a["hidden"] and not a["deleted"]]} for g in data["category_groups"] if not g["hidden"] and not g["deleted"]]
+    return [{"name":g["name"],"categories":[{"id":a["id"],"name":a["name"],"balance_milliunits":a["balance"]} for a in g["categories"] if not a["hidden"] and not a["deleted"]]} for g in data["category_groups"] if not g["hidden"] and not g["deleted"]]
 
 @app.get("/api/inventory")
 def inventory():
