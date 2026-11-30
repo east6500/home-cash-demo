@@ -153,6 +153,17 @@ def session_claim(request: Request):
         claim_owner(request)
     return {"owned":True}
 
+@app.post("/api/session/release")
+def session_release(request: Request):
+    global owner_id, owner_until
+    if request.headers.get("origin") not in ("http://127.0.0.1:8000","http://localhost:8000") or request.headers.get("x-home-cash")!="test":
+        raise HTTPException(403,"Local test only")
+    with owner_guard:
+        if owner_id==request.headers.get("x-home-cash-client") and not drawer_lock.locked():
+            owner_id=None
+            owner_until=0
+    return {"released":True}
+
 @app.post("/api/drawer/test")
 def drawer_test(request: Request):
     if request.headers.get("origin") not in ("http://127.0.0.1:8000","http://localhost:8000") or request.headers.get("x-home-cash")!="test":
