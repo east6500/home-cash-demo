@@ -298,3 +298,70 @@ def test_mode():
 async def payees(budget: uuid.UUID):
     data = await ynab("budgets/"+str(budget)+"/payees")
     return [{"id":p["id"],"name":p["name"]} for p in data["payees"] if not p["deleted"] and not p.get("transfer_account_id")]
+
+
+# Explicit, simulation-only YNAB writes; durable immutable request per import ID.
+@app.get("/api/ynab/posting-status")
+def posting_status():
+    with closing(connect()) as c:
+        return {r["id"]:json.loads(r["payload"]).get("result",{}) for r in c.execute("SELECT * FROM outbox WHERE status='ynab-posted'")}
+
+@app.post("/api/ynab/post-withdrawal")
+async def post_withdrawal(request: Request, body: dict):
+    if not SOFTWARE_TEST or request.headers.get("origin") not in ("http://127.0.0.1:8000","http://localhost:8000") or request.headers.get("x-home-cash")!="test":
+        raise HTTPException(403,"Software test only")
+    try: key=str(uuid.UUID(body["id"]))
+    except (KeyError,ValueError,TypeError): raise HTTPException(422,"Invalid transaction ID")
+    with closing(connect()) as c:
+        row=c.execute("SELECT payload FROM demo_state WHERE id=1").fetchone()
+        state=json.loads(row["payload"]) if row else {}
+        q=next((x for x in state.get("ynabQueue",[]) if x.get("id")==key),None)
+        prior=c.execute("SELECT * FROM outbox WHERE id=?",(key,)).fetchone()
+    if prior and prior["status"]=="ynab-posted": return json.loads(prior["payload"])["result"]
+    if not q or state.get("pending"): raise HTTPException(409,"Saved withdrawal required; close drawer first")
+    m=get_ynab_mapping()
+    budget=q.get("budget")
+    account=q.get("account_id")
+    target=q.get("transferAccountId")
+    amount=q.get("amount")
+    if target and type(amount) is int and amount>0: account,target,amount=target,account,-amount
+    if not budget or budget!=m.get("budget") or account!=m.get("account0") or type(amount) is not int or amount>=0 or amount%10 or q.get("category_id") or (target and target not in (m.get("account1"),m.get("account2"))):
+        raise HTTPException(422,"Withdrawal mapping requires review")
+    if not target and q.get("reason") not in ("","Withdrawal category or transfer account requires selection"):
+        raise HTTPException(422,"Withdrawal requires review")
+    from datetime import datetime
+    tx={"account_id":account,"amount":amount,"date":datetime.fromisoformat(q["date"]).astimezone().date().isoformat(),"memo":str(q.get("memo","HOME CASH TEST"))[:200],"cleared":"uncleared","approved":False,"import_id":"HC:"+uuid.UUID(key).hex}
+    if not tx["memo"].startswith("HOME CASH TEST"): raise HTTPException(422,"Test memo required")
+    if target:
+        accounts_data=await ynab("budgets/"+budget+"/accounts")
+        a=next((a for a in accounts_data["accounts"] if a["id"]==target and not a["closed"] and not a["deleted"]),None)
+        if not a or not a.get("transfer_payee_id"): raise HTTPException(422,"Transfer payee unavailable")
+        tx["payee_id"]=a["transfer_payee_id"]
+    payload={"budget":budget,"transaction":tx}
+    with closing(connect()) as c,c:
+        c.execute("BEGIN IMMEDIATE")
+        c.execute("INSERT OR IGNORE INTO outbox VALUES (?,?,?)",(key,json.dumps(payload),"ynab-pending"))
+        old=c.execute("SELECT * FROM outbox WHERE id=?",(key,)).fetchone()
+        saved=json.loads(old["payload"])
+        if old["status"]=="ynab-posted": return saved["result"]
+        if saved!=payload: raise HTTPException(409,"Posting details changed; review original request")
+    token=os.environ.get("YNAB_TOKEN")
+    if not token:
+        try: token=(Path.home()/".home-cash-ynab-token").read_text().strip()
+        except OSError: pass
+    if not token: raise HTTPException(503,"YNAB token not configured")
+    try:
+        async with httpx.AsyncClient(timeout=20) as client:
+            response=await client.post("https://api.ynab.com/v1/budgets/"+budget+"/transactions",headers={"Authorization":"Bearer "+token},json={"transaction":tx})
+        if response.status_code not in (200,201,409): raise HTTPException(502,"YNAB returned status "+str(response.status_code))
+        if response.status_code==409:
+            data=await ynab("budgets/"+budget+"/accounts/"+account+"/transactions?since_date="+tx["date"])
+            found=next((t for t in data["transactions"] if t.get("import_id")==tx["import_id"] and not t.get("deleted")),None)
+        else: found=response.json()["data"].get("transaction")
+        if not found or not found.get("id") or found.get("amount")!=amount or found.get("account_id")!=account: raise HTTPException(502,"Posting not verified; retry safely")
+    except httpx.RequestError: raise HTTPException(503,"YNAB unavailable; retry safely")
+    result={"status":"Posted","transaction_id":found["id"]}
+    payload["result"]=result
+    with closing(connect()) as c,c:
+        c.execute("UPDATE outbox SET payload=?,status='ynab-posted' WHERE id=?",(json.dumps(payload),key))
+    return result
