@@ -88,53 +88,46 @@ hardware_stop = threading.Event()
 @app.on_event("shutdown")
 def stop_hardware():
     hardware_stop.set()
+    with process_guard:
+        if active_process is not None and active_process.poll() is None:
+            active_process.terminate()
     hardware_worker.shutdown(wait=True)
 
 
-def hardware_cycle():
-    d = None
+import subprocess, sys, json
+process_guard=threading.Lock()
+active_process=None
+
+def run_hardware(mode):
+    global active_process
+    result={"phase":"error","error":"Hardware process exited without confirmation"}
+    with process_guard:
+        if hardware_stop.is_set(): return result
+        p=subprocess.Popen([sys.executable,str(Path(__file__).with_name("hardware_worker.py")),mode],stdout=subprocess.PIPE,text=True)
+        active_process=p
     try:
-        import hid
-        d = hid.device()
-        d.open(0x07c5,0x0500)
-        def status():
-            d.send_feature_report([0,0,0])
-            a=d.read(64,500)
-            return a[0] if a and a[0] in (1,2) else None
-        n=0
-        deadline=time.monotonic()+5
-        while not hardware_stop.is_set() and time.monotonic()<deadline:
-            n=n+1 if status()==2 else 0
-            if n>=3: break
-            time.sleep(.2)
-        else: raise RuntimeError("Drawer not confirmed closed")
-        d.send_feature_report([0,1,1])
-        seen=False
-        missing=0
-        n=0
-        deadline=time.monotonic()+600
-        while not hardware_stop.is_set() and time.monotonic()<deadline:
-            s=status()
-            missing=missing+1 if s is None else 0
-            if missing>=5: raise RuntimeError('Drawer status unavailable; check USB connection')
-            if s==1:
-                seen=True
-                n=0
-                drawer_state["phase"]="open"
-            elif s==2 and seen:
-                n+=1
-                if n>=3:
-                    drawer_state["phase"]="complete"
-                    return
-            else: n=0
-            time.sleep(.2)
-        raise RuntimeError("Drawer cycle timed out")
+        for line in p.stdout:
+            try: event=json.loads(line)
+            except ValueError: continue
+            result=event
+            if mode=="cycle" and event.get("phase")=="open":
+                drawer_state.update(event)
+        code=p.wait()
+        if code!=0:
+            return {"phase":"error","error":"Hardware process exited abnormally; verify drawer and recover"}
+        return result
+    finally:
+        with process_guard:
+            active_process=None
+        p.stdout.close()
+
+def hardware_cycle():
+    try:
+        drawer_state.update(run_hardware("cycle"))
     except Exception as e:
         drawer_state.update(phase="error",error=str(e))
     finally:
-        try:
-            if d is not None: d.close()
-        finally: drawer_lock.release()
+        drawer_lock.release()
 
 from fastapi import Request
 @app.post("/api/drawer/test")
@@ -207,23 +200,10 @@ def verify_closed():
     return hardware_worker.submit(verify_closed_worker).result()
 
 def verify_closed_worker():
-    d=None
     try:
-        import hid
-        d=hid.device()
-        d.open(0x07c5,0x0500)
-        n=0
-        deadline=time.monotonic()+4
-        while not hardware_stop.is_set() and time.monotonic()<deadline:
-            d.send_feature_report([0,0,0])
-            a=d.read(64,500)
-            n=n+1 if a and a[0]==2 else 0
-            if n>=3: return {"closed":True}
-            time.sleep(.2)
-        return {"closed":False,"reason":"Drawer closure not verified. Close drawer and retry."}
+        v=run_hardware("verify")
+        return {"closed":v.get("phase")=="complete","reason":v.get("error","Drawer closure not verified")}
     except Exception:
         return {"closed":False,"reason":"Drawer unavailable. Check USB connection and retry."}
     finally:
-        try:
-            if d is not None: d.close()
-        finally: drawer_lock.release()
+        drawer_lock.release()
