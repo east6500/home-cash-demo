@@ -7,10 +7,14 @@ from pydantic import BaseModel, Field
 
 app = FastAPI(title="Home Cash Backend")
 DB = Path(os.environ.get("HOME_CASH_DB", str(Path(__file__).with_name("cash.sqlite3"))))
+SOFTWARE_TEST = os.environ.get("HOME_CASH_SOFTWARE_TEST") == "1"
+MAPPING_DB = DB
+if SOFTWARE_TEST:
+    DB = DB.with_name(DB.stem + "-software.sqlite3")
 DENOMS = [10000,5000,2000,1000,500,100,25,10,5,1]
 
-def connect():
-    c = sqlite3.connect(DB, timeout=15)
+def connect(path=None):
+    c = sqlite3.connect(path or DB, timeout=15)
     c.row_factory = sqlite3.Row
     return c
 
@@ -169,6 +173,7 @@ def session_release(request: Request):
 
 @app.post("/api/drawer/test")
 def drawer_test(request: Request):
+    if SOFTWARE_TEST: raise HTTPException(403,"Hardware disabled in software test mode")
     if request.headers.get("origin") not in ("http://127.0.0.1:8000","http://localhost:8000") or request.headers.get("x-home-cash")!="test":
         raise HTTPException(403,"Local test page required")
     with owner_guard:
@@ -235,6 +240,7 @@ def put_demo_state(request: Request, body: dict):
 
 @app.get("/api/drawer/verify-closed")
 def verify_closed(request: Request):
+    if SOFTWARE_TEST: return {"closed":True,"reason":"Simulated closure"}
     with owner_guard:
         claim_owner(request)
         if not drawer_lock.acquire(blocking=False):
@@ -250,12 +256,12 @@ def verify_closed_worker():
     finally:
         drawer_lock.release()
 
-with closing(connect()) as c,c:
+with closing(connect(MAPPING_DB)) as c,c:
     c.execute("CREATE TABLE IF NOT EXISTS ynab_mapping (id INTEGER PRIMARY KEY CHECK(id=1), payload TEXT NOT NULL)")
 
 @app.get("/api/ynab/mapping")
 def get_ynab_mapping():
-    with closing(connect()) as c:
+    with closing(connect(MAPPING_DB)) as c:
         row=c.execute("SELECT payload FROM ynab_mapping WHERE id=1").fetchone()
         return json.loads(row["payload"]) if row else {}
 
@@ -275,8 +281,13 @@ def put_ynab_mapping(request: Request, body: dict):
     ids=[body[k] for k in ("account0","account1","account2") if body.get(k)]
     if len(ids)!=len(set(ids)):
         raise HTTPException(422,"Select distinct accounts")
-    with owner_guard, closing(connect()) as c,c:
-        if drawer_lock.locked() or (owner_id and time.monotonic()<owner_until and owner_id!=request.headers.get("x-home-cash-client")):
+    with owner_guard, closing(connect(MAPPING_DB)) as c,c:
+        pending=c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='demo_state'").fetchone()
+        if drawer_lock.locked() or (pending and any(json.loads(row["payload"]).get("pending") for row in c.execute("SELECT payload FROM demo_state"))):
             raise HTTPException(409,"Cash drawer in use")
         c.execute("INSERT INTO ynab_mapping VALUES (1,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload",(json.dumps(body),))
     return body
+
+@app.get("/api/test-mode")
+def test_mode():
+    return {"software":SOFTWARE_TEST}
