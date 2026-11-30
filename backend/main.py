@@ -249,3 +249,34 @@ def verify_closed_worker():
         return {"closed":False,"reason":"Drawer unavailable. Check USB connection and retry."}
     finally:
         drawer_lock.release()
+
+with closing(connect()) as c,c:
+    c.execute("CREATE TABLE IF NOT EXISTS ynab_mapping (id INTEGER PRIMARY KEY CHECK(id=1), payload TEXT NOT NULL)")
+
+@app.get("/api/ynab/mapping")
+def get_ynab_mapping():
+    with closing(connect()) as c:
+        row=c.execute("SELECT payload FROM ynab_mapping WHERE id=1").fetchone()
+        return json.loads(row["payload"]) if row else {}
+
+@app.put("/api/ynab/mapping")
+def put_ynab_mapping(request: Request, body: dict):
+    if request.headers.get("origin") not in ("http://127.0.0.1:8000","http://localhost:8000") or request.headers.get("x-home-cash")!="test":
+        raise HTTPException(403,"Local test only")
+    if set(body)-{"budget","account0","account1","account2"}:
+        raise HTTPException(422,"Invalid mapping")
+    try:
+        for v in body.values():
+            if v: uuid.UUID(v)
+    except (ValueError,TypeError,AttributeError):
+        raise HTTPException(422,"Invalid mapping ID")
+    if any(not isinstance(v,str) for v in body.values()):
+        raise HTTPException(422,"Invalid mapping")
+    ids=[body[k] for k in ("account0","account1","account2") if body.get(k)]
+    if len(ids)!=len(set(ids)):
+        raise HTTPException(422,"Select distinct accounts")
+    with owner_guard, closing(connect()) as c,c:
+        if drawer_lock.locked() or (owner_id and time.monotonic()<owner_until and owner_id!=request.headers.get("x-home-cash-client")):
+            raise HTTPException(409,"Cash drawer in use")
+        c.execute("INSERT INTO ynab_mapping VALUES (1,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload",(json.dumps(body),))
+    return body
