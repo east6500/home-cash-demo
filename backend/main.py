@@ -324,8 +324,8 @@ async def post_withdrawal(request: Request, body: dict):
     account=q.get("account_id")
     target=q.get("transferAccountId")
     amount=q.get("amount")
-    if target and type(amount) is int and amount>0: account,target,amount=target,account,-amount
-    if not budget or budget!=m.get("budget") or account!=m.get("account0") or type(amount) is not int or amount>=0 or amount%10 or q.get("category_id") or (target and target not in (m.get("account1"),m.get("account2"))):
+    if target and type(amount) is int and amount>0 and q.get("kind")!="deposit": account,target,amount=target,account,-amount
+    if not budget or budget!=m.get("budget") or account!=m.get("account0") or type(amount) is not int or amount==0 or amount%10 or q.get("category_id") or (amount<0 and target and target not in (m.get("account1"),m.get("account2"))) or (amount>0 and (q.get("kind")!="deposit" or q.get("reason") or q.get("depositType") not in ("received","replenish") or bool(target)!=(q.get("depositType")=="replenish"))):
         raise HTTPException(422,"Withdrawal mapping requires review")
     if not target and q.get("reason") not in ("","Withdrawal category or transfer account requires selection"):
         raise HTTPException(422,"Withdrawal requires review")
@@ -335,7 +335,7 @@ async def post_withdrawal(request: Request, body: dict):
     if target:
         accounts_data=await ynab("budgets/"+budget+"/accounts")
         a=next((a for a in accounts_data["accounts"] if a["id"]==target and not a["closed"] and not a["deleted"]),None)
-        if not a or not a.get("transfer_payee_id"): raise HTTPException(422,"Transfer payee unavailable")
+        if not a or (amount>0 and (a["type"]!="checking" or target==account)) or not a.get("transfer_payee_id"): raise HTTPException(422,"Transfer payee unavailable")
         tx["payee_id"]=a["transfer_payee_id"]
     payload={"budget":budget,"transaction":tx}
     with closing(connect()) as c,c:
