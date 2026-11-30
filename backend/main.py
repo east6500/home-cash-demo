@@ -101,10 +101,13 @@ def hardware_cycle():
         else: raise RuntimeError("Drawer not confirmed closed")
         d.send_feature_report([0,1,1])
         seen=False
+        missing=0
         n=0
         deadline=time.monotonic()+600
         while time.monotonic()<deadline:
             s=status()
+            missing=missing+1 if s is None else 0
+            if missing>=5: raise RuntimeError('Drawer status unavailable; check USB connection')
             if s==1:
                 seen=True
                 n=0
@@ -187,3 +190,28 @@ def put_demo_state(request: Request, body: dict):
         c.execute("INSERT INTO demo_state VALUES (1,?,?) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,payload=excluded.payload",(current+1,json.dumps(state)))
         c.execute("INSERT INTO demo_writes VALUES (?,?)",(key,current+1))
         return {"revision":current+1}
+
+@app.get("/api/drawer/verify-closed")
+def verify_closed():
+    if not drawer_lock.acquire(blocking=False):
+        return {"closed":False,"reason":"Drawer cycle still active. Close drawer and retry."}
+    d=None
+    try:
+        import hid
+        d=hid.device()
+        d.open(0x07c5,0x0500)
+        n=0
+        deadline=time.monotonic()+4
+        while time.monotonic()<deadline:
+            d.send_feature_report([0,0,0])
+            a=d.read(64,500)
+            n=n+1 if a and a[0]==2 else 0
+            if n>=3: return {"closed":True}
+            time.sleep(.2)
+        return {"closed":False,"reason":"Drawer closure not verified. Close drawer and retry."}
+    except Exception:
+        return {"closed":False,"reason":"Drawer unavailable. Check USB connection and retry."}
+    finally:
+        try:
+            if d is not None: d.close()
+        finally: drawer_lock.release()
