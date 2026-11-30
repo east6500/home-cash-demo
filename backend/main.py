@@ -269,11 +269,13 @@ def get_ynab_mapping():
 def put_ynab_mapping(request: Request, body: dict):
     if request.headers.get("origin") not in ("http://127.0.0.1:8000","http://localhost:8000") or request.headers.get("x-home-cash")!="test":
         raise HTTPException(403,"Local test only")
-    if set(body)-{"budget","account0","account1","account2","child0","child1"}:
+    if set(body)-{"budget","account0","account1","account2","child0","child1","funding0","funding1","payee0","payee1","enabled0","enabled1"}:
         raise HTTPException(422,"Invalid mapping")
     try:
-        for v in body.values():
-            if v: uuid.UUID(v)
+        for k,v in body.items():
+            if k.startswith("enabled"):
+                if v not in ("0","1"): raise ValueError("Invalid enabled flag")
+            elif v: uuid.UUID(v)
     except (ValueError,TypeError,AttributeError):
         raise HTTPException(422,"Invalid mapping ID")
     if any(not isinstance(v,str) for v in body.values()):
@@ -291,3 +293,8 @@ def put_ynab_mapping(request: Request, body: dict):
 @app.get("/api/test-mode")
 def test_mode():
     return {"software":SOFTWARE_TEST}
+
+@app.get("/api/ynab/payees")
+async def payees(budget: uuid.UUID):
+    data = await ynab("budgets/"+str(budget)+"/payees")
+    return [{"id":p["id"],"name":p["name"]} for p in data["payees"] if not p["deleted"] and not p.get("transfer_account_id")]
