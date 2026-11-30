@@ -263,7 +263,7 @@ def get_ynab_mapping():
 def put_ynab_mapping(request: Request, body: dict):
     if request.headers.get("origin") not in ("http://127.0.0.1:8000","http://localhost:8000") or request.headers.get("x-home-cash")!="test":
         raise HTTPException(403,"Local test only")
-    if set(body)-{"budget","account0","account1","account2"}:
+    if set(body)-{"budget","account0","account1","account2","child0","child1"}:
         raise HTTPException(422,"Invalid mapping")
     try:
         for v in body.values():
