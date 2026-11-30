@@ -81,6 +81,15 @@ import threading, time, uuid
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1","localhost"])
 drawer_lock = threading.Lock()
 drawer_state = {"phase":"idle"}
+from concurrent.futures import ThreadPoolExecutor
+hardware_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="drawer")
+hardware_stop = threading.Event()
+
+@app.on_event("shutdown")
+def stop_hardware():
+    hardware_stop.set()
+    hardware_worker.shutdown(wait=True)
+
 
 def hardware_cycle():
     d = None
@@ -94,7 +103,7 @@ def hardware_cycle():
             return a[0] if a and a[0] in (1,2) else None
         n=0
         deadline=time.monotonic()+5
-        while time.monotonic()<deadline:
+        while not hardware_stop.is_set() and time.monotonic()<deadline:
             n=n+1 if status()==2 else 0
             if n>=3: break
             time.sleep(.2)
@@ -104,7 +113,7 @@ def hardware_cycle():
         missing=0
         n=0
         deadline=time.monotonic()+600
-        while time.monotonic()<deadline:
+        while not hardware_stop.is_set() and time.monotonic()<deadline:
             s=status()
             missing=missing+1 if s is None else 0
             if missing>=5: raise RuntimeError('Drawer status unavailable; check USB connection')
@@ -136,7 +145,7 @@ def drawer_test(request: Request):
         raise HTTPException(409,"Drawer busy")
     drawer_state.clear()
     drawer_state.update(phase="opening", cycle_id=uuid.uuid4().hex)
-    threading.Thread(target=hardware_cycle,daemon=True).start()
+    hardware_worker.submit(hardware_cycle)
     return dict(drawer_state)
 
 @app.get("/api/drawer/test")
@@ -195,6 +204,9 @@ def put_demo_state(request: Request, body: dict):
 def verify_closed():
     if not drawer_lock.acquire(blocking=False):
         return {"closed":False,"reason":"Drawer cycle still active. Close drawer and retry."}
+    return hardware_worker.submit(verify_closed_worker).result()
+
+def verify_closed_worker():
     d=None
     try:
         import hid
@@ -202,7 +214,7 @@ def verify_closed():
         d.open(0x07c5,0x0500)
         n=0
         deadline=time.monotonic()+4
-        while time.monotonic()<deadline:
+        while not hardware_stop.is_set() and time.monotonic()<deadline:
             d.send_feature_report([0,0,0])
             a=d.read(64,500)
             n=n+1 if a and a[0]==2 else 0
