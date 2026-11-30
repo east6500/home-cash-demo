@@ -130,12 +130,37 @@ def hardware_cycle():
         drawer_lock.release()
 
 from fastapi import Request
+# Ownership is scoped to the running server; pending transactions survive restart.
+owner_guard=threading.RLock()
+owner_id=None
+owner_until=0
+def claim_owner(request):
+    global owner_id, owner_until
+    client=request.headers.get("x-home-cash-client","")
+    if not client or len(client)>100:
+        raise HTTPException(403,"Client identity required")
+    now=time.monotonic()
+    if owner_id!=client and (now<owner_until or drawer_lock.locked()):
+        raise HTTPException(409,"Cash drawer in use")
+    owner_id=client
+    owner_until=now+20
+
+@app.post("/api/session")
+def session_claim(request: Request):
+    if request.headers.get("origin") not in ("http://127.0.0.1:8000","http://localhost:8000") or request.headers.get("x-home-cash")!="test":
+        raise HTTPException(403,"Local test only")
+    with owner_guard:
+        claim_owner(request)
+    return {"owned":True}
+
 @app.post("/api/drawer/test")
 def drawer_test(request: Request):
     if request.headers.get("origin") not in ("http://127.0.0.1:8000","http://localhost:8000") or request.headers.get("x-home-cash")!="test":
         raise HTTPException(403,"Local test page required")
-    if not drawer_lock.acquire(blocking=False):
-        raise HTTPException(409,"Drawer busy")
+    with owner_guard:
+        claim_owner(request)
+        if not drawer_lock.acquire(blocking=False):
+            raise HTTPException(409,"Drawer busy")
     drawer_state.clear()
     drawer_state.update(phase="opening", cycle_id=uuid.uuid4().hex)
     hardware_worker.submit(hardware_cycle)
@@ -180,7 +205,8 @@ def put_demo_state(request: Request, body: dict):
     counts=state.get("counts")
     if not isinstance(counts,list) or len(counts)!=10 or any(type(n) is not int or n<0 or n>100000000 for n in counts) or not isinstance(state.get("logs"),list) or not isinstance(state.get("settings"),dict):
         raise HTTPException(422,"Invalid inventory")
-    with closing(connect()) as c, c:
+    with owner_guard, closing(connect()) as c, c:
+        claim_owner(request)
         c.execute("BEGIN IMMEDIATE")
         prior=c.execute("SELECT revision FROM demo_writes WHERE id=?",(key,)).fetchone()
         row=c.execute("SELECT revision FROM demo_state WHERE id=1").fetchone()
@@ -194,9 +220,11 @@ def put_demo_state(request: Request, body: dict):
         return {"revision":current+1}
 
 @app.get("/api/drawer/verify-closed")
-def verify_closed():
-    if not drawer_lock.acquire(blocking=False):
-        return {"closed":False,"reason":"Drawer cycle still active. Close drawer and retry."}
+def verify_closed(request: Request):
+    with owner_guard:
+        claim_owner(request)
+        if not drawer_lock.acquire(blocking=False):
+            return {"closed":False,"reason":"Drawer cycle still active. Close drawer and retry."}
     return hardware_worker.submit(verify_closed_worker).result()
 
 def verify_closed_worker():
