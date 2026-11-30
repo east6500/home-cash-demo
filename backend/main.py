@@ -151,3 +151,39 @@ from fastapi.responses import FileResponse
 @app.get("/")
 def local_demo():
     return FileResponse(Path(__file__).resolve().parent.parent / "index.html", headers={"Cache-Control":"no-store"})
+
+# Demo storage only; separate from future live inventory and YNAB.
+import json
+with closing(connect()) as c, c:
+    c.execute("CREATE TABLE IF NOT EXISTS demo_state (id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL, payload TEXT NOT NULL)")
+    c.execute("CREATE TABLE IF NOT EXISTS demo_writes (id TEXT PRIMARY KEY, revision INTEGER NOT NULL)")
+@app.get("/api/demo-state")
+def get_demo_state():
+    with closing(connect()) as c:
+        row = c.execute("SELECT revision,payload FROM demo_state WHERE id=1").fetchone()
+        return {"revision":row["revision"],"state":json.loads(row["payload"])} if row else {"revision":0,"state":None}
+
+@app.put("/api/demo-state")
+def put_demo_state(request: Request, body: dict):
+    if request.headers.get("origin") not in ("http://127.0.0.1:8000","http://localhost:8000") or request.headers.get("x-home-cash")!="test":
+        raise HTTPException(403,"Local test only")
+    state=body.get("state")
+    rev=body.get("revision")
+    key=body.get("write_id")
+    if not isinstance(state,dict) or type(rev) is not int or not isinstance(key,str) or len(key)>100:
+        raise HTTPException(422,"Invalid state")
+    counts=state.get("counts")
+    if not isinstance(counts,list) or len(counts)!=10 or any(type(n) is not int or n<0 or n>100000000 for n in counts) or not isinstance(state.get("logs"),list) or not isinstance(state.get("settings"),dict):
+        raise HTTPException(422,"Invalid inventory")
+    with closing(connect()) as c, c:
+        c.execute("BEGIN IMMEDIATE")
+        prior=c.execute("SELECT revision FROM demo_writes WHERE id=?",(key,)).fetchone()
+        row=c.execute("SELECT revision FROM demo_state WHERE id=1").fetchone()
+        current=row["revision"] if row else 0
+        if prior:
+            if prior["revision"]!=current: raise HTTPException(409,"State changed")
+            return {"revision":current}
+        if rev!=current: raise HTTPException(409,"State changed; reload")
+        c.execute("INSERT INTO demo_state VALUES (1,?,?) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,payload=excluded.payload",(current+1,json.dumps(state)))
+        c.execute("INSERT INTO demo_writes VALUES (?,?)",(key,current+1))
+        return {"revision":current+1}
