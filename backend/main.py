@@ -330,7 +330,7 @@ async def post_withdrawal(request: Request, body: dict):
     if not target and q.get("reason") not in ("","Withdrawal category or transfer account requires selection"):
         raise HTTPException(422,"Withdrawal requires review")
     from datetime import datetime
-    tx={"account_id":account,"amount":amount,"date":datetime.fromisoformat(q["date"]).astimezone().date().isoformat(),"memo":str(q.get("memo","HOME CASH TEST"))[:200],"cleared":"uncleared","approved":False,"import_id":"HC:"+uuid.UUID(key).hex}
+    tx={"account_id":account,"amount":amount,"date":datetime.fromisoformat(q["date"].replace("Z","+00:00")).astimezone().date().isoformat(),"memo":str(q.get("memo","HOME CASH TEST"))[:200],"cleared":"uncleared","approved":False,"import_id":"HC:"+uuid.UUID(key).hex}
     if not tx["memo"].startswith("HOME CASH TEST"): raise HTTPException(422,"Test memo required")
     if target:
         accounts_data=await ynab("budgets/"+budget+"/accounts")
