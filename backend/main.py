@@ -389,3 +389,18 @@ async def post_withdrawal(request: Request, body: dict):
     with closing(connect()) as c,c:
         c.execute("UPDATE outbox SET payload=?,status='ynab-posted' WHERE id=?",(json.dumps(payload),key))
     return result
+
+
+@app.get("/api/ynab/verify-posting/{key}")
+async def verify_posting(key: str):
+    if not SOFTWARE_TEST: raise HTTPException(403,"Software test only")
+    with closing(connect()) as c:
+        row=c.execute("SELECT payload FROM outbox WHERE id=? AND status='ynab-posted'",(key,)).fetchone()
+    if not row: raise HTTPException(404,"No saved posting")
+    p=json.loads(row["payload"])
+    budget=p["budget"]
+    tid=p["result"]["transaction_id"]
+    data=await ynab("budgets/"+budget+"/transactions/"+tid)
+    t=data["transaction"]
+    budgets_data=await ynab("budgets")
+    return {"budget":next((b["name"] for b in budgets_data["budgets"] if b["id"]==budget),budget),"account":t.get("account_name"),"amount":t.get("amount"),"date":t.get("date"),"memo":t.get("memo"),"deleted":t.get("deleted"),"approved":t.get("approved"),"id":tid}
