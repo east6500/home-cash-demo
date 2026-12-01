@@ -400,7 +400,17 @@ async def verify_posting(key: str):
     p=json.loads(row["payload"])
     budget=p["budget"]
     tid=p["result"]["transaction_id"]
-    data=await ynab("budgets/"+budget+"/transactions/"+tid)
-    t=data["transaction"]
     budgets_data=await ynab("budgets")
+    name=next((b["name"] for b in budgets_data["budgets"] if b["id"]==budget),budget)
+    original=p["transaction"]
+    try:
+        data=await ynab("budgets/"+budget+"/transactions/"+tid)
+        t=data["transaction"]
+    except HTTPException as e:
+        if e.detail!="YNAB returned status 404": raise
+        data=await ynab("budgets/"+budget+"/accounts/"+original["account_id"]+"/transactions?since_date="+original["date"])
+        matches=[t for t in data["transactions"] if t.get("import_id")==original.get("import_id")]
+        if len(matches)!=1:
+            return {"budget":name,"account":original["account_id"],"amount":original["amount"],"date":original["date"],"memo":original.get("memo"),"verification":"Not found by transaction ID or import ID" if not matches else "Multiple import matches; review required","id":tid}
+        t=matches[0]
     return {"budget":next((b["name"] for b in budgets_data["budgets"] if b["id"]==budget),budget),"account":t.get("account_name"),"amount":t.get("amount"),"date":t.get("date"),"memo":t.get("memo"),"deleted":t.get("deleted"),"approved":t.get("approved"),"id":tid}
