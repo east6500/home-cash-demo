@@ -329,6 +329,11 @@ async def post_withdrawal(request: Request, body: dict):
         raise HTTPException(422,"Withdrawal mapping requires review")
     if not target and q.get("reason") not in ("","Withdrawal category or transfer account requires selection"):
         raise HTTPException(422,"Withdrawal requires review")
+    # Fail closed: only the explicitly named, unique test budget may receive writes.
+    budgets_data=await ynab("budgets")
+    test_budgets=[b["id"] for b in budgets_data["budgets"] if b["name"]=="Home Cash - TEST"]
+    if test_budgets!=[budget]:
+        raise HTTPException(403,"Posting blocked: select the unique Home Cash - TEST budget")
     from datetime import datetime
     tx={"account_id":account,"amount":amount,"date":datetime.fromisoformat(q["date"].replace("Z","+00:00")).astimezone().date().isoformat(),"memo":str(q.get("memo","HOME CASH TEST"))[:200],"cleared":"uncleared","approved":False,"import_id":"HC:"+uuid.UUID(key).hex}
     if not tx["memo"].startswith("HOME CASH TEST"): raise HTTPException(422,"Test memo required")
