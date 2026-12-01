@@ -331,7 +331,7 @@ async def post_withdrawal(request: Request, body: dict):
         raise HTTPException(422,"Withdrawal requires review")
     # Fail closed: only the explicitly named, unique test budget may receive writes.
     budgets_data=await ynab("budgets")
-    test_budgets=[b["id"] for b in budgets_data["budgets"] if b["name"]=="Home Cash - TEST"]
+    test_budgets=[b["id"] for b in budgets_data["budgets"] if b["name"].strip().casefold()=="home cash - test"]
     if test_budgets!=[budget]:
         raise HTTPException(403,"Posting blocked: select the unique Home Cash - TEST budget")
     from datetime import datetime
