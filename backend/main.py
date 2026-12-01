@@ -325,7 +325,11 @@ async def post_withdrawal(request: Request, body: dict):
     target=q.get("transferAccountId")
     amount=q.get("amount")
     wallet_kind=q.get("kind")=="wallet"
-    if q.get("kind")=="child-cash":
+    if q.get("kind")=="child-bank":
+        child=q.get("child")
+        if type(child) is not int or child not in (0,1) or m.get("enabled"+str(child), "1" if child==0 else "0")!="1" or not budget or budget!=m.get("budget") or not account or account!=m.get("funding"+str(child)) or type(amount) is not int or amount>=0 or amount%10 or target or q.get("reason") or not q.get("category_id") or q.get("category_id")!=m.get("child"+str(child)) or q.get("payee_id")!= (m.get("payee"+str(child)) or None):
+            raise HTTPException(422,"Child bank mapping requires review")
+    elif q.get("kind")=="child-cash":
         child=q.get("child")
         if type(child) is not int or child not in (0,1) or not budget or budget!=m.get("budget") or not account or account!=m.get("account0") or type(amount) is not int or not amount or amount%10 or target or q.get("reason") or not q.get("category_id") or q.get("category_id")!=m.get("child"+str(child)):
             raise HTTPException(422,"Child cash mapping requires review")
@@ -347,7 +351,10 @@ async def post_withdrawal(request: Request, body: dict):
         raise HTTPException(403,"Posting blocked: select the unique Home Cash - TEST budget")
     from datetime import datetime
     tx={"account_id":account,"amount":amount,"date":datetime.fromisoformat(q["date"].replace("Z","+00:00")).astimezone().date().isoformat(),"memo":str(q.get("memo","HOME CASH TEST"))[:200],"cleared":"uncleared","approved":False,"import_id":"HC:"+uuid.UUID(key).hex}
-    if q.get("kind")=="child-cash": tx["category_id"]=q["category_id"]
+    if q.get("kind") in ("child-cash","child-bank"): tx["category_id"]=q["category_id"]
+    if q.get("kind")=="child-bank":
+        if q.get("payee_id"): tx["payee_id"]=q["payee_id"]
+        else: tx["payee_name"]=("Kallen Bank","Kendall Bank")[q["child"]]
     if not tx["memo"].startswith("HOME CASH TEST"): raise HTTPException(422,"Test memo required")
     if target:
         accounts_data=await ynab("budgets/"+budget+"/accounts")
