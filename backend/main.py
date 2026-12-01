@@ -269,7 +269,7 @@ def get_ynab_mapping():
 def put_ynab_mapping(request: Request, body: dict):
     if request.headers.get("origin") not in ("http://127.0.0.1:8000","http://localhost:8000") or request.headers.get("x-home-cash")!="test":
         raise HTTPException(403,"Local test only")
-    if set(body)-{"budget","account0","account1","account2","child0","child1","funding0","funding1","payee0","payee1","enabled0","enabled1"}:
+    if set(body)-{"budget","account0","account1","account2","child0","child1","funding0","funding1","payee0","payee1","enabled0","enabled1","reimbursement"}:
         raise HTTPException(422,"Invalid mapping")
     try:
         for k,v in body.items():
@@ -333,6 +333,11 @@ async def post_withdrawal(request: Request, body: dict):
         child=q.get("child")
         if type(child) is not int or child not in (0,1) or not budget or budget!=m.get("budget") or not account or account!=m.get("account0") or type(amount) is not int or not amount or amount%10 or target or q.get("reason") or not q.get("category_id") or q.get("category_id")!=m.get("child"+str(child)):
             raise HTTPException(422,"Child cash mapping requires review")
+    elif q.get("kind")=="child-purchase":
+        child=q.get("child")
+        p=next((p for p in state.get("purchases",[]) if p.get("id")==key),None)
+        if type(child) is not int or child not in (0,1) or not p or p.get("child")!=child or p.get("wallet") not in (0,1) or account!=m.get("account"+str(p["wallet"]+1)) or not account or not budget or budget!=m.get("budget") or type(amount) is not int or amount>=0 or amount!=-p["cents"]*10 or target or q.get("reason") or not q.get("category_id") or q["category_id"]!=m.get("reimbursement") or q["category_id"] in (m.get("child0"),m.get("child1")):
+            raise HTTPException(422,"Purchase mapping requires review")
     elif wallet_kind:
         wallets=(m.get("account1"),m.get("account2"))
         action=q.get("walletAction")
@@ -351,7 +356,7 @@ async def post_withdrawal(request: Request, body: dict):
         raise HTTPException(403,"Posting blocked: select the unique Home Cash - TEST budget")
     from datetime import datetime
     tx={"account_id":account,"amount":amount,"date":datetime.fromisoformat(q["date"].replace("Z","+00:00")).astimezone().date().isoformat(),"memo":str(q.get("memo","HOME CASH TEST"))[:200],"cleared":"uncleared","approved":False,"import_id":"HC:"+uuid.UUID(key).hex}
-    if q.get("kind") in ("child-cash","child-bank"): tx["category_id"]=q["category_id"]
+    if q.get("kind") in ("child-cash","child-bank","child-purchase"): tx["category_id"]=q["category_id"]
     if q.get("kind")=="child-bank":
         if q.get("payee_id"): tx["payee_id"]=q["payee_id"]
         else: tx["payee_name"]=("Kallen Bank","Kendall Bank")[q["child"]]
