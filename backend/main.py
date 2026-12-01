@@ -318,17 +318,24 @@ async def post_withdrawal(request: Request, body: dict):
         q=next((x for x in state.get("ynabQueue",[]) if x.get("id")==key),None)
         prior=c.execute("SELECT * FROM outbox WHERE id=?",(key,)).fetchone()
     if prior and prior["status"]=="ynab-posted": return json.loads(prior["payload"])["result"]
-    if not q or state.get("pending"): raise HTTPException(409,"Saved withdrawal required; close drawer first")
+    if not q or state.get("pending"): raise HTTPException(409,"Saved transaction required; close drawer first")
     m=get_ynab_mapping()
     budget=q.get("budget")
     account=q.get("account_id")
     target=q.get("transferAccountId")
     amount=q.get("amount")
-    if target and type(amount) is int and amount>0 and q.get("kind")!="deposit": account,target,amount=target,account,-amount
-    if not budget or budget!=m.get("budget") or account!=m.get("account0") or type(amount) is not int or amount==0 or amount%10 or q.get("category_id") or (amount<0 and target and target not in (m.get("account1"),m.get("account2"))) or (amount>0 and (q.get("kind")!="deposit" or q.get("reason") or q.get("depositType") not in ("received","replenish") or bool(target)!=(q.get("depositType")=="replenish"))):
-        raise HTTPException(422,"Withdrawal mapping requires review")
-    if not target and q.get("reason") not in ("","Withdrawal category or transfer account requires selection"):
-        raise HTTPException(422,"Withdrawal requires review")
+    wallet_kind=q.get("kind")=="wallet"
+    if wallet_kind:
+        wallets=(m.get("account1"),m.get("account2"))
+        action=q.get("walletAction")
+        if not budget or budget!=m.get("budget") or not account or account not in wallets or type(amount) is not int or not amount or amount%10 or q.get("category_id") or q.get("reason") or action not in ("received","spending","transfer") or (action=="received")!=(amount>0) or (action=="transfer")!=bool(target) or (target and (target not in wallets or target==account)):
+            raise HTTPException(422,"Wallet mapping requires review")
+    else:
+        if target and type(amount) is int and amount>0 and q.get("kind")!="deposit": account,target,amount=target,account,-amount
+        if not budget or budget!=m.get("budget") or account!=m.get("account0") or type(amount) is not int or amount==0 or amount%10 or q.get("category_id") or (amount<0 and target and target not in (m.get("account1"),m.get("account2"))) or (amount>0 and (q.get("kind")!="deposit" or q.get("reason") or q.get("depositType") not in ("received","replenish") or bool(target)!=(q.get("depositType")=="replenish"))):
+            raise HTTPException(422,"Withdrawal mapping requires review")
+        if not target and q.get("reason") not in ("","Withdrawal category or transfer account requires selection"):
+            raise HTTPException(422,"Withdrawal requires review")
     # Fail closed: only the explicitly named, unique test budget may receive writes.
     budgets_data=await ynab("budgets")
     test_budgets=[b["id"] for b in budgets_data["budgets"] if b["name"].strip().casefold()=="home cash - test"]
