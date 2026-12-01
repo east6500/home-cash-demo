@@ -333,6 +333,11 @@ async def post_withdrawal(request: Request, body: dict):
         child=q.get("child")
         if type(child) is not int or child not in (0,1) or not budget or budget!=m.get("budget") or not account or account!=m.get("account0") or type(amount) is not int or not amount or amount%10 or target or q.get("reason") or not q.get("category_id") or q.get("category_id")!=m.get("child"+str(child)):
             raise HTTPException(422,"Child cash mapping requires review")
+    elif q.get("kind")=="held-repayment":
+        child=q.get("child")
+        p=next((p for p in state.get("purchases",[]) if p.get("child")==child and any(r.get("id")==key and r.get("method")=="held" and not r.get("reversal") and r.get("cents")==q.get("cents") for r in p.get("repayments",[]))),None)
+        if type(child) is not int or child not in (0,1) or not p or not budget or budget!=m.get("budget") or not account or account!=m.get("account0") or amount!=0 or target or q.get("reason") or type(q.get("cents")) is not int or q["cents"]<=0 or not m.get("reimbursement") or not m.get("child"+str(child)) or m["reimbursement"] in (m.get("child0"),m.get("child1")) or q.get("category_id")!=m["reimbursement"] or q.get("sourceCategory")!=m["child"+str(child)]:
+            raise HTTPException(422,"Held repayment mapping requires review")
     elif q.get("kind")=="child-purchase":
         child=q.get("child")
         p=next((p for p in state.get("purchases",[]) if p.get("id")==key),None)
@@ -357,6 +362,8 @@ async def post_withdrawal(request: Request, body: dict):
     from datetime import datetime
     tx={"account_id":account,"amount":amount,"date":datetime.fromisoformat(q["date"].replace("Z","+00:00")).astimezone().date().isoformat(),"memo":str(q.get("memo","HOME CASH TEST"))[:200],"cleared":"uncleared","approved":False,"import_id":"HC:"+uuid.UUID(key).hex}
     if q.get("kind") in ("child-cash","child-bank","child-purchase"): tx["category_id"]=q["category_id"]
+    if q.get("kind")=="held-repayment":
+        tx["subtransactions"]=[{"amount":-q["cents"]*10,"category_id":q["sourceCategory"]},{"amount":q["cents"]*10,"category_id":q["category_id"]}]
     if q.get("kind")=="child-bank":
         if q.get("payee_id"): tx["payee_id"]=q["payee_id"]
         else: tx["payee_name"]=("Kallen Bank","Kendall Bank")[q["child"]]
@@ -389,6 +396,10 @@ async def post_withdrawal(request: Request, body: dict):
         else: found=response.json()["data"].get("transaction")
         if not found or not found.get("id") or found.get("amount")!=amount or found.get("account_id")!=account: raise HTTPException(502,"Posting not verified; retry safely")
     except httpx.RequestError: raise HTTPException(503,"YNAB unavailable; retry safely")
+    if q.get("kind")=="held-repayment":
+        expected=sorted((x["category_id"],x["amount"]) for x in tx["subtransactions"])
+        actual=sorted((x.get("category_id") or "",x["amount"]) for x in found.get("subtransactions",[]) if not x.get("deleted"))
+        if actual!=expected: raise HTTPException(502,"Split categories not verified; review before retry")
     result={"status":"Posted","transaction_id":found["id"]}
     payload["result"]=result
     with closing(connect()) as c,c:
