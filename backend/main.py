@@ -179,6 +179,7 @@ def session_release(request: Request):
 @app.post("/api/drawer/test")
 def drawer_test(request: Request):
     if SOFTWARE_TEST: raise HTTPException(403,"Hardware disabled in software test mode")
+    if os.environ.get("HOME_CASH_LOCAL_HTTPS") == "1": raise HTTPException(403,"Physical drawer authorization not yet enabled")
     if request.headers.get("origin") not in ALLOWED_ORIGINS or request.headers.get("x-home-cash")!="test":
         raise HTTPException(403,"Local test page required")
     with owner_guard:
@@ -435,3 +436,65 @@ async def verify_posting(key: str):
             return {"budget":name,"account":original["account_id"],"amount":original["amount"],"date":original["date"],"memo":original.get("memo"),"verification":"Not found by transaction ID or import ID" if not matches else "Multiple import matches; review required","id":tid}
         t=matches[0]
     return {"budget":next((b["name"] for b in budgets_data["budgets"] if b["id"]==budget),budget),"account":t.get("account_name"),"amount":t.get("amount"),"date":t.get("date"),"memo":t.get("memo"),"deleted":t.get("deleted"),"approved":t.get("approved"),"id":tid}
+
+# Passkey enrollment: HTTPS only, administrator-issued single-use code.
+import secrets, hmac
+from webauthn import generate_registration_options, verify_registration_response, options_to_json
+from webauthn.helpers.structs import AuthenticatorSelectionCriteria, UserVerificationRequirement, ResidentKeyRequirement
+from webauthn.helpers import base64url_to_bytes, bytes_to_base64url
+ENROLL_FILE = Path.home() / ".home-cash-enrollment"
+RP_ID = "homecash.local"
+RP_ORIGIN = "https://homecash.local"
+enroll_lock = threading.Lock()
+enroll_pending = {}
+with closing(connect()) as c,c:
+    c.execute("CREATE TABLE IF NOT EXISTS passkeys (id TEXT PRIMARY KEY, public_key TEXT NOT NULL, sign_count INTEGER NOT NULL, label TEXT NOT NULL)")
+
+def enrollment_check(request, code):
+    if os.environ.get("HOME_CASH_LOCAL_HTTPS") != "1" or request.headers.get("origin") != RP_ORIGIN:
+        raise HTTPException(403,"Local HTTPS required")
+    try:
+        if time.time() - ENROLL_FILE.stat().st_mtime > 600: raise OSError()
+        expected = ENROLL_FILE.read_text().strip()
+    except OSError:
+        raise HTTPException(403,"Enrollment is closed")
+    if not isinstance(code,str) or not expected or not hmac.compare_digest(code,expected):
+        raise HTTPException(403,"Invalid enrollment code")
+
+@app.post("/api/passkeys/register/options")
+def passkey_options(request: Request, body: dict):
+    with enroll_lock:
+        enrollment_check(request,body.get("code"))
+        label=body.get("label")
+        if not isinstance(label,str) or not label.strip() or len(label)>80:
+            raise HTTPException(422,"Enter a device label")
+        options=generate_registration_options(rp_id=RP_ID,rp_name="Home Cash",user_id=secrets.token_bytes(32),user_name=label,user_display_name=label,authenticator_selection=AuthenticatorSelectionCriteria(resident_key=ResidentKeyRequirement.REQUIRED,user_verification=UserVerificationRequirement.REQUIRED))
+        key=secrets.token_urlsafe(32)
+        enroll_pending.clear()
+        enroll_pending[key]=(options.challenge,label,time.monotonic()+120)
+        return {"key":key,"options":json.loads(options_to_json(options))}
+
+@app.post("/api/passkeys/register/finish")
+def passkey_finish(request: Request, body: dict):
+    with enroll_lock:
+        enrollment_check(request,body.get("code"))
+        pending=enroll_pending.pop(body.get("key",""),None)
+        if not pending or time.monotonic()>pending[2]:
+            raise HTTPException(400,"Enrollment expired; try again")
+        try:
+            v=verify_registration_response(credential=body["credential"],expected_challenge=pending[0],expected_rp_id=RP_ID,expected_origin=RP_ORIGIN,require_user_verification=True)
+        except Exception:
+            raise HTTPException(400,"Passkey verification failed")
+        with closing(connect()) as c,c:
+            c.execute("INSERT INTO passkeys VALUES (?,?,?,?)",(bytes_to_base64url(v.credential_id),bytes_to_base64url(v.credential_public_key),v.sign_count,pending[1]))
+        ENROLL_FILE.unlink(missing_ok=True)
+        return {"registered":True}
+
+@app.get("/passkeys",response_class=HTMLResponse)
+def passkey_page():
+    return """<!doctype html><html><meta name="viewport" content="width=device-width,initial-scale=1"><title>Home Cash Passkeys</title><body style="font:18px system-ui;max-width:440px;margin:40px auto;padding:20px"><h1>Register a passkey</h1><p>Use an enrollment code from the Raspberry Pi administrator.</p><form id="f"><label>Device or person name<input id="label" required style="display:block;width:100%;font:inherit;margin:8px 0 20px"></label><label>Enrollment code<input id="code" type="password" required style="display:block;width:100%;font:inherit;margin:8px 0 20px"></label><button style="background:#16803d;color:white;border:0;padding:16px;width:100%;border-radius:12px;font:inherit">Register passkey</button></form><p id="status"></p><a href="/">Home Cash</a><script>
+const dec=s=>Uint8Array.from(atob(s.replace(/-/g,'+').replace(/_/g,'/')+'='.repeat((4-s.length%4)%4)),c=>c.charCodeAt(0));
+const enc=b=>btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\\+/g,'-').replace(/\\//g,'_').replace(/=+$/,'');
+async function post(path,body){const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});const j=await r.json();if(!r.ok)throw Error(j.detail||'Request failed');return j}
+document.getElementById('f').onsubmit=async e=>{e.preventDefault();const f=e.currentTarget,b=f.querySelector('button'),s=document.getElementById('status'),code=document.getElementById('code').value;b.disabled=true;try{const j=await post('/api/passkeys/register/options',{code,label:document.getElementById('label').value});const o=j.options;o.challenge=dec(o.challenge);o.user.id=dec(o.user.id);const c=await navigator.credentials.create({publicKey:o});await post('/api/passkeys/register/finish',{code,key:j.key,credential:{id:c.id,rawId:enc(c.rawId),type:c.type,response:{clientDataJSON:enc(c.response.clientDataJSON),attestationObject:enc(c.response.attestationObject)},clientExtensionResults:c.getClientExtensionResults()}});s.textContent='Passkey registered successfully.';f.reset()}catch(e){s.textContent=e.message}finally{b.disabled=false}};
+</script></body></html>"""
