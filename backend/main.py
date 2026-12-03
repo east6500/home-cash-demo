@@ -85,7 +85,12 @@ async def reconciliation():
 from fastapi.responses import HTMLResponse
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 import threading, time, uuid
-app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1","localhost"])
+ALLOWED_HOSTS = ["127.0.0.1", "localhost"]
+ALLOWED_ORIGINS = ("http://127.0.0.1:8000", "http://localhost:8000")
+if os.environ.get("HOME_CASH_LOCAL_HTTPS") == "1":
+    ALLOWED_HOSTS.append("homecash.local")
+    ALLOWED_ORIGINS += ("https://homecash.local",)
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=ALLOWED_HOSTS)
 drawer_lock = threading.Lock()
 drawer_state = {"phase":"idle"}
 from concurrent.futures import ThreadPoolExecutor
@@ -154,7 +159,7 @@ def claim_owner(request):
 
 @app.post("/api/session")
 def session_claim(request: Request):
-    if request.headers.get("origin") not in ("http://127.0.0.1:8000","http://localhost:8000") or request.headers.get("x-home-cash")!="test":
+    if request.headers.get("origin") not in ALLOWED_ORIGINS or request.headers.get("x-home-cash")!="test":
         raise HTTPException(403,"Local test only")
     with owner_guard:
         claim_owner(request)
@@ -163,7 +168,7 @@ def session_claim(request: Request):
 @app.post("/api/session/release")
 def session_release(request: Request):
     global owner_id, owner_until
-    if request.headers.get("origin") not in ("http://127.0.0.1:8000","http://localhost:8000") or request.headers.get("x-home-cash")!="test":
+    if request.headers.get("origin") not in ALLOWED_ORIGINS or request.headers.get("x-home-cash")!="test":
         raise HTTPException(403,"Local test only")
     with owner_guard:
         if owner_id==request.headers.get("x-home-cash-client") and not drawer_lock.locked():
@@ -174,7 +179,7 @@ def session_release(request: Request):
 @app.post("/api/drawer/test")
 def drawer_test(request: Request):
     if SOFTWARE_TEST: raise HTTPException(403,"Hardware disabled in software test mode")
-    if request.headers.get("origin") not in ("http://127.0.0.1:8000","http://localhost:8000") or request.headers.get("x-home-cash")!="test":
+    if request.headers.get("origin") not in ALLOWED_ORIGINS or request.headers.get("x-home-cash")!="test":
         raise HTTPException(403,"Local test page required")
     with owner_guard:
         claim_owner(request)
@@ -214,7 +219,7 @@ def get_demo_state():
 
 @app.put("/api/demo-state")
 def put_demo_state(request: Request, body: dict):
-    if request.headers.get("origin") not in ("http://127.0.0.1:8000","http://localhost:8000") or request.headers.get("x-home-cash")!="test":
+    if request.headers.get("origin") not in ALLOWED_ORIGINS or request.headers.get("x-home-cash")!="test":
         raise HTTPException(403,"Local test only")
     state=body.get("state")
     rev=body.get("revision")
@@ -267,7 +272,7 @@ def get_ynab_mapping():
 
 @app.put("/api/ynab/mapping")
 def put_ynab_mapping(request: Request, body: dict):
-    if request.headers.get("origin") not in ("http://127.0.0.1:8000","http://localhost:8000") or request.headers.get("x-home-cash")!="test":
+    if request.headers.get("origin") not in ALLOWED_ORIGINS or request.headers.get("x-home-cash")!="test":
         raise HTTPException(403,"Local test only")
     if set(body)-{"budget","account0","account1","account2","child0","child1","funding0","funding1","payee0","payee1","enabled0","enabled1","reimbursement"}:
         raise HTTPException(422,"Invalid mapping")
@@ -308,7 +313,7 @@ def posting_status():
 
 @app.post("/api/ynab/post-withdrawal")
 async def post_withdrawal(request: Request, body: dict):
-    if not SOFTWARE_TEST or request.headers.get("origin") not in ("http://127.0.0.1:8000","http://localhost:8000") or request.headers.get("x-home-cash")!="test":
+    if not SOFTWARE_TEST or request.headers.get("origin") not in ALLOWED_ORIGINS or request.headers.get("x-home-cash")!="test":
         raise HTTPException(403,"Software test only")
     try: key=str(uuid.UUID(body["id"]))
     except (KeyError,ValueError,TypeError): raise HTTPException(422,"Invalid transaction ID")
