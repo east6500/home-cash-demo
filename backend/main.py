@@ -298,7 +298,7 @@ def put_ynab_mapping(request: Request, body: dict):
 
 @app.get("/api/test-mode")
 def test_mode():
-    return {"software":SOFTWARE_TEST,"hardware":SOFTWARE_TEST and os.environ.get("HOME_CASH_HARDWARE_TRANSACTIONS")=="1"}
+    return {"software":SOFTWARE_TEST,"hardware":SOFTWARE_TEST and os.environ.get("HOME_CASH_HARDWARE_TRANSACTIONS")=="1","fun":SOFTWARE_TEST and os.environ.get("HOME_CASH_FUN_DRAWER")=="1"}
 
 @app.get("/api/ynab/payees")
 async def payees(budget: uuid.UUID):
@@ -650,6 +650,28 @@ def drawer_transaction(request: Request, body: dict):
             pending=json.loads(row["payload"]).get("pending") if row else None
         if not pending or pending.get("id")!=body.get("pending_id"):
             raise HTTPException(409,"Saved pending transaction required")
+        if not drawer_lock.acquire(blocking=False):
+            raise HTTPException(409,"Drawer busy")
+    drawer_state.clear()
+    drawer_state.update(phase="opening",cycle_id=uuid.uuid4().hex)
+    try:
+        hardware_worker.submit(hardware_cycle)
+    except Exception:
+        drawer_lock.release()
+        raise
+    return dict(drawer_state)
+
+@app.post("/api/drawer/fun")
+def fun_drawer(request: Request):
+    auth_origin(request)
+    if not SOFTWARE_TEST or os.environ.get("HOME_CASH_HARDWARE_TRANSACTIONS")!="1" or os.environ.get("HOME_CASH_FUN_DRAWER")!="1":
+        raise HTTPException(403,"Fun drawer disabled")
+    with owner_guard:
+        claim_owner(request)
+        with closing(connect()) as c:
+            row=c.execute("SELECT payload FROM demo_state WHERE id=1").fetchone()
+            if row and json.loads(row["payload"]).get("pending"):
+                raise HTTPException(409,"Resolve pending transaction first")
         if not drawer_lock.acquire(blocking=False):
             raise HTTPException(409,"Drawer busy")
     drawer_state.clear()
