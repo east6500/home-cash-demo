@@ -235,9 +235,13 @@ with closing(connect()) as c, c:
     c.execute("CREATE TABLE IF NOT EXISTS demo_writes (id TEXT PRIMARY KEY, revision INTEGER NOT NULL)")
 @app.get("/api/demo-state")
 def get_demo_state():
+    import re
+    html = (Path(__file__).resolve().parent.parent / "index.html").read_text(encoding="utf-8")
+    match = re.search(r"HOME CASH · Build ([0-9.]+) —", html)
+    build = match.group(1) if match else None
     with closing(connect()) as c:
         row = c.execute("SELECT revision,payload FROM demo_state WHERE id=1").fetchone()
-        return {"revision":row["revision"],"state":json.loads(row["payload"])} if row else {"revision":0,"state":None}
+        return {"revision":row["revision"],"state":json.loads(row["payload"]),"build":build} if row else {"revision":0,"state":None,"build":build}
 
 @app.put("/api/demo-state")
 def put_demo_state(request: Request, body: dict):
