@@ -298,7 +298,7 @@ def put_ynab_mapping(request: Request, body: dict):
 
 @app.get("/api/test-mode")
 def test_mode():
-    return {"software":SOFTWARE_TEST}
+    return {"software":SOFTWARE_TEST,"hardware":SOFTWARE_TEST and os.environ.get("HOME_CASH_HARDWARE_TRANSACTIONS")=="1"}
 
 @app.get("/api/ynab/payees")
 async def payees(budget: uuid.UUID):
@@ -595,7 +595,7 @@ def verify_pin(request: Request, body: dict):
 
 @app.post("/api/drawer/diagnostic")
 def drawer_diagnostic(request: Request, body: dict):
-    if not SOFTWARE_TEST or os.environ.get("HOME_CASH_HARDWARE_DIAGNOSTIC")!="1":
+    if not SOFTWARE_TEST or os.environ.get("HOME_CASH_HARDWARE_DIAGNOSTIC")!="1" or os.environ.get("HOME_CASH_HARDWARE_TRANSACTIONS")=="1":
         raise HTTPException(403,"Hardware diagnostic disabled")
     # PIN-free diagnostic is only available directly on the Pi, not via Caddy.
     if not request.client or request.client.host not in ("127.0.0.1","::1") or request.headers.get("host")!="127.0.0.1:8000" or request.headers.get("x-forwarded-for") or request.headers.get("origin") or request.headers.get("x-home-cash-diagnostic")!="local":
@@ -619,3 +619,44 @@ def drawer_diagnostic_page():
 const b=document.getElementById('b'),s=document.getElementById('s'),p=document.getElementById('pin'),client=crypto.randomUUID();
 b.onclick=async()=>{b.disabled=true;try{const pin=p.value;p.value='';const r=await fetch('/api/drawer/diagnostic',{method:'POST',headers:{'Content-Type':'application/json','X-Home-Cash-Client':client},body:JSON.stringify({pin})});const j=await r.json();if(!r.ok)throw Error(j.detail);for(let i=0;i<2100;i++){const q=await fetch('/api/drawer/test',{cache:'no-store'}),v=await q.json();if(v.cycle_id!==j.cycle_id)throw Error('Cycle changed');s.textContent=({opening:'Opening...',open:'Drawer open — close it now',complete:'Drawer closed — test passed',error:v.error})[v.phase]||v.phase;if(['complete','error'].includes(v.phase))return;await new Promise(r=>setTimeout(r,300))}throw Error('Timed out')}catch(e){s.textContent=e.message}finally{b.disabled=false}};
 </script></body></html>"""
+
+drawer_grants={}
+@app.post("/api/pin/drawer-grant")
+def drawer_grant(request: Request, body: dict):
+    if not SOFTWARE_TEST or os.environ.get("HOME_CASH_HARDWARE_TRANSACTIONS")!="1":
+        raise HTTPException(403,"Hardware transactions disabled")
+    check_pin(request,body)
+    with owner_guard:
+        claim_owner(request)
+        now=time.monotonic()
+        for k in list(drawer_grants):
+            if drawer_grants[k][1]<now: drawer_grants.pop(k)
+        key=secrets.token_urlsafe(32)
+        drawer_grants[key]=(owner_id,now+20)
+        return {"verified":True,"grant":key}
+
+@app.post("/api/drawer/transaction")
+def drawer_transaction(request: Request, body: dict):
+    auth_origin(request)
+    if not SOFTWARE_TEST or os.environ.get("HOME_CASH_HARDWARE_TRANSACTIONS")!="1":
+        raise HTTPException(403,"Hardware transactions disabled")
+    with owner_guard:
+        claim_owner(request)
+        grant=drawer_grants.pop(body.get("grant",""),None)
+        if not grant or grant[0]!=owner_id or grant[1]<time.monotonic():
+            raise HTTPException(403,"Fresh PIN authorization required")
+        with closing(connect()) as c:
+            row=c.execute("SELECT payload FROM demo_state WHERE id=1").fetchone()
+            pending=json.loads(row["payload"]).get("pending") if row else None
+        if not pending or pending.get("id")!=body.get("pending_id"):
+            raise HTTPException(409,"Saved pending transaction required")
+        if not drawer_lock.acquire(blocking=False):
+            raise HTTPException(409,"Drawer busy")
+    drawer_state.clear()
+    drawer_state.update(phase="opening",cycle_id=uuid.uuid4().hex)
+    try:
+        hardware_worker.submit(hardware_cycle)
+    except Exception:
+        drawer_lock.release()
+        raise
+    return dict(drawer_state)
