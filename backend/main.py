@@ -91,15 +91,25 @@ if os.environ.get("HOME_CASH_LOCAL_HTTPS") == "1":
     ALLOWED_HOSTS.append("homecash.local")
     ALLOWED_ORIGINS += ("https://homecash.local",)
 REMOTE_HOST = os.environ.get("HOME_CASH_REMOTE_HOST","")
+REMOTE_ORIGIN = "https://"+REMOTE_HOST if REMOTE_HOST else ""
 if REMOTE_HOST and SOFTWARE_TEST:
     ALLOWED_HOSTS.append(REMOTE_HOST)
+    ALLOWED_ORIGINS += (REMOTE_ORIGIN,)
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=ALLOWED_HOSTS)
 from starlette.responses import PlainTextResponse
 @app.middleware("http")
-async def remote_preview_guard(request, call_next):
+async def remote_test_guard(request, call_next):
     if REMOTE_HOST and request.headers.get("host","").split(":")[0].lower()==REMOTE_HOST.lower():
-        if not SOFTWARE_TEST or request.method not in ("GET","HEAD") or request.url.path not in ("/","/api/test-mode","/api/demo-state","/api/ynab/posting-status"):
-            return PlainTextResponse("Remote preview only",status_code=403)
+        if not SOFTWARE_TEST or os.environ.get("HOME_CASH_HARDWARE_TRANSACTIONS")=="1":
+            return PlainTextResponse("Remote testing unavailable while physical mode is enabled",status_code=403)
+        path=request.url.path
+        allowed_get={"/","/api/test-mode","/api/demo-state","/api/ynab/posting-status","/api/ynab/mapping","/api/ynab/budgets","/api/ynab/accounts","/api/ynab/categories","/api/ynab/payees"}
+        allowed_write={("POST","/api/session"),("POST","/api/session/release"),("PUT","/api/demo-state"),("PUT","/api/ynab/mapping"),("POST","/api/ynab/post-withdrawal"),("POST","/api/pin/verify")}
+        if request.method in ("GET","HEAD"):
+            if path not in allowed_get and not path.startswith("/api/ynab/verify-posting/"):
+                return PlainTextResponse("Remote endpoint disabled",status_code=403)
+        elif (request.method,path) not in allowed_write or request.headers.get("origin")!=REMOTE_ORIGIN:
+            return PlainTextResponse("Remote endpoint disabled",status_code=403)
     return await call_next(request)
 
 drawer_lock = threading.Lock()
@@ -572,7 +582,8 @@ with closing(connect(PIN_STATE)) as c,c:
 PIN_STATE.chmod(0o600)
 
 def check_pin(request, body):
-    auth_origin(request)
+    if not (SOFTWARE_TEST and REMOTE_ORIGIN and request.headers.get('origin')==REMOTE_ORIGIN and request.headers.get('host')==REMOTE_HOST and request.url.path=='/api/pin/verify' and os.environ.get('HOME_CASH_HARDWARE_TRANSACTIONS')!='1'):
+        auth_origin(request)
     with pin_guard, closing(connect(PIN_STATE)) as c:
         row=c.execute("SELECT failures,locked_until FROM pin_state WHERE id=1").fetchone()
         now=time.time()
