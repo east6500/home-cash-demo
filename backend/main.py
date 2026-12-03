@@ -549,3 +549,39 @@ async function post(path,body){const r=await fetch(path,{method:'POST',headers:{
 const b=document.getElementById('b'),s=document.getElementById('s');
 b.onclick=async()=>{b.disabled=true;s.textContent='Waiting for authorization...';try{const j=await post('/api/passkeys/test/options',{}),o=j.options;o.challenge=dec(o.challenge);o.allowCredentials=o.allowCredentials.map(x=>({...x,id:dec(x.id)}));const c=await navigator.credentials.get({publicKey:o});const v=await post('/api/passkeys/test/finish',{key:j.key,credential:{id:c.id,rawId:enc(c.rawId),type:c.type,response:{clientDataJSON:enc(c.response.clientDataJSON),authenticatorData:enc(c.response.authenticatorData),signature:enc(c.response.signature),userHandle:c.response.userHandle?enc(c.response.userHandle):null},clientExtensionResults:c.getClientExtensionResults()}});s.textContent='Authorization successful: '+v.label}catch(e){s.textContent=e.message}finally{b.disabled=false}};
 </script></body></html>"""
+
+# PIN verification for software-mode drawer preview.
+import hashlib
+PIN_FILE = Path.home() / ".home-cash-pin"
+pin_guard = threading.Lock()
+pin_failures = 0
+pin_locked_until = 0
+
+@app.post("/api/pin/verify")
+def verify_pin(request: Request, body: dict):
+    global pin_failures, pin_locked_until
+    auth_origin(request)
+    if not SOFTWARE_TEST: raise HTTPException(403,"PIN preview is software test only")
+    with pin_guard:
+        now=time.monotonic()
+        if now<pin_locked_until: raise HTTPException(429,"Too many attempts. Wait five minutes.")
+        try:
+            salt, expected = PIN_FILE.read_text().strip().split(":")
+            salt=bytes.fromhex(salt)
+            expected=bytes.fromhex(expected)
+            if len(salt)!=16 or len(expected)!=32: raise ValueError()
+        except (OSError,ValueError):
+            raise HTTPException(503,"PIN not configured")
+        pin=body.get("pin")
+        if not isinstance(pin,str) or len(pin)!=4 or not pin.isascii() or not pin.isdigit():
+            raise HTTPException(422,"Enter four digits")
+        actual=hashlib.scrypt(pin.encode(),salt=salt,n=16384,r=8,p=1,dklen=32)
+        if not hmac.compare_digest(actual,expected):
+            pin_failures+=1
+            if pin_failures>=5:
+                pin_locked_until=now+300
+                pin_failures=0
+                raise HTTPException(429,"Too many attempts. Wait five minutes.")
+            raise HTTPException(403,"Incorrect PIN")
+        pin_failures=0
+        return {"verified":True}
