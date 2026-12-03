@@ -498,3 +498,54 @@ const enc=b=>btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\\+/g,'-')
 async function post(path,body){const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});const j=await r.json();if(!r.ok)throw Error(j.detail||'Request failed');return j}
 document.getElementById('f').onsubmit=async e=>{e.preventDefault();const f=e.currentTarget,b=f.querySelector('button'),s=document.getElementById('status'),code=document.getElementById('code').value;b.disabled=true;try{const j=await post('/api/passkeys/register/options',{code,label:document.getElementById('label').value});const o=j.options;o.challenge=dec(o.challenge);o.user.id=dec(o.user.id);const c=await navigator.credentials.create({publicKey:o});await post('/api/passkeys/register/finish',{code,key:j.key,credential:{id:c.id,rawId:enc(c.rawId),type:c.type,response:{clientDataJSON:enc(c.response.clientDataJSON),attestationObject:enc(c.response.attestationObject)},clientExtensionResults:c.getClientExtensionResults()}});s.textContent='Passkey registered successfully.';f.reset()}catch(e){s.textContent=e.message}finally{b.disabled=false}};
 </script></body></html>"""
+
+# Authentication diagnostic only: no drawer or financial permissions granted.
+from webauthn import generate_authentication_options, verify_authentication_response
+from webauthn.helpers.structs import PublicKeyCredentialDescriptor
+auth_pending = {}
+auth_guard = threading.Lock()
+
+def auth_origin(request):
+    if os.environ.get("HOME_CASH_LOCAL_HTTPS") != "1" or request.headers.get("origin") != RP_ORIGIN:
+        raise HTTPException(403,"Local HTTPS required")
+
+@app.post("/api/passkeys/test/options")
+def auth_test_options(request: Request):
+    auth_origin(request)
+    with auth_guard, closing(connect()) as c:
+        now=time.monotonic()
+        for k in list(auth_pending):
+            if auth_pending[k][1]<now: auth_pending.pop(k)
+        if len(auth_pending)>=64: raise HTTPException(429,"Try again shortly")
+        rows=c.execute("SELECT id FROM passkeys").fetchall()
+        if not rows: raise HTTPException(403,"No registered passkeys")
+        o=generate_authentication_options(rp_id=RP_ID,allow_credentials=[PublicKeyCredentialDescriptor(id=base64url_to_bytes(r["id"])) for r in rows],user_verification=UserVerificationRequirement.REQUIRED)
+        key=secrets.token_urlsafe(32)
+        auth_pending[key]=(o.challenge,now+120)
+        return {"key":key,"options":json.loads(options_to_json(o))}
+
+@app.post("/api/passkeys/test/finish")
+def auth_test_finish(request: Request, body: dict):
+    auth_origin(request)
+    with auth_guard, closing(connect()) as c,c:
+        pending=auth_pending.pop(body.get("key",""),None)
+        if not pending or pending[1]<time.monotonic(): raise HTTPException(400,"Challenge expired; try again")
+        try:
+            credential=body["credential"]
+            row=c.execute("SELECT * FROM passkeys WHERE id=?",(credential["id"],)).fetchone()
+            if not row: raise ValueError("Unknown credential")
+            v=verify_authentication_response(credential=credential,expected_challenge=pending[0],expected_rp_id=RP_ID,expected_origin=RP_ORIGIN,credential_public_key=base64url_to_bytes(row["public_key"]),credential_current_sign_count=row["sign_count"],require_user_verification=True)
+        except Exception:
+            raise HTTPException(403,"Passkey verification failed")
+        c.execute("UPDATE passkeys SET sign_count=? WHERE id=?",(v.new_sign_count,row["id"]))
+        return {"verified":True,"label":row["label"]}
+
+@app.get("/passkeys/test",response_class=HTMLResponse)
+def auth_test_page():
+    return """<!doctype html><html><meta name="viewport" content="width=device-width,initial-scale=1"><title>Home Cash Authorization Test</title><body style="font:18px system-ui;max-width:440px;margin:40px auto;padding:20px"><h1>Test authorization</h1><p>No cash drawer or financial transactions will occur.</p><button id="b" style="background:#16803d;color:white;border:0;padding:18px;width:100%;border-radius:12px;font:inherit">Authorize with passkey</button><p id="s" role="status"></p><a href="/">Home Cash</a><script>
+const dec=s=>Uint8Array.from(atob(s.replace(/-/g,'+').replace(/_/g,'/')+'='.repeat((4-s.length%4)%4)),c=>c.charCodeAt(0));
+const enc=b=>btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\\+/g,'-').replace(/\\//g,'_').replace(/=+$/,'');
+async function post(path,body){const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});const j=await r.json();if(!r.ok)throw Error(j.detail||'Request failed');return j}
+const b=document.getElementById('b'),s=document.getElementById('s');
+b.onclick=async()=>{b.disabled=true;s.textContent='Waiting for authorization...';try{const j=await post('/api/passkeys/test/options',{}),o=j.options;o.challenge=dec(o.challenge);o.allowCredentials=o.allowCredentials.map(x=>({...x,id:dec(x.id)}));const c=await navigator.credentials.get({publicKey:o});const v=await post('/api/passkeys/test/finish',{key:j.key,credential:{id:c.id,rawId:enc(c.rawId),type:c.type,response:{clientDataJSON:enc(c.response.clientDataJSON),authenticatorData:enc(c.response.authenticatorData),signature:enc(c.response.signature),userHandle:c.response.userHandle?enc(c.response.userHandle):null},clientExtensionResults:c.getClientExtensionResults()}});s.textContent='Authorization successful: '+v.label}catch(e){s.textContent=e.message}finally{b.disabled=false}};
+</script></body></html>"""
