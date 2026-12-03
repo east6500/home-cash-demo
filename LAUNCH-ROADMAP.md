@@ -22,3 +22,5 @@ Checkpoint 030.6.27: Wi-Fi and cellular simulated withdrawals passed. Same Tails
 - [ ] Push notifications
 
 Do not enable live funds until essential authorization, accounting and recovery gates pass.
+
+- [ ] Offline wallet spending, receipts and child purchase drafts; durable local queue, unique IDs, server validation, conflict review and YNAB deduplication. Never allow offline drawer operations, held repayments or bank transfers. Keep offline safety lock for launch.
