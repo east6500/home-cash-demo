@@ -90,7 +90,18 @@ ALLOWED_ORIGINS = ("http://127.0.0.1:8000", "http://localhost:8000")
 if os.environ.get("HOME_CASH_LOCAL_HTTPS") == "1":
     ALLOWED_HOSTS.append("homecash.local")
     ALLOWED_ORIGINS += ("https://homecash.local",)
+REMOTE_HOST = os.environ.get("HOME_CASH_REMOTE_HOST","")
+if REMOTE_HOST and SOFTWARE_TEST:
+    ALLOWED_HOSTS.append(REMOTE_HOST)
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=ALLOWED_HOSTS)
+from starlette.responses import PlainTextResponse
+@app.middleware("http")
+async def remote_preview_guard(request, call_next):
+    if REMOTE_HOST and request.headers.get("host","").split(":")[0].lower()==REMOTE_HOST.lower():
+        if not SOFTWARE_TEST or request.method not in ("GET","HEAD") or request.url.path not in ("/","/api/test-mode","/api/demo-state","/api/ynab/posting-status"):
+            return PlainTextResponse("Remote preview only",status_code=403)
+    return await call_next(request)
+
 drawer_lock = threading.Lock()
 drawer_state = {"phase":"idle"}
 from concurrent.futures import ThreadPoolExecutor
