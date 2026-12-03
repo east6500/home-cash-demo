@@ -550,21 +550,23 @@ const b=document.getElementById('b'),s=document.getElementById('s');
 b.onclick=async()=>{b.disabled=true;s.textContent='Waiting for authorization...';try{const j=await post('/api/passkeys/test/options',{}),o=j.options;o.challenge=dec(o.challenge);o.allowCredentials=o.allowCredentials.map(x=>({...x,id:dec(x.id)}));const c=await navigator.credentials.get({publicKey:o});const v=await post('/api/passkeys/test/finish',{key:j.key,credential:{id:c.id,rawId:enc(c.rawId),type:c.type,response:{clientDataJSON:enc(c.response.clientDataJSON),authenticatorData:enc(c.response.authenticatorData),signature:enc(c.response.signature),userHandle:c.response.userHandle?enc(c.response.userHandle):null},clientExtensionResults:c.getClientExtensionResults()}});s.textContent='Authorization successful: '+v.label}catch(e){s.textContent=e.message}finally{b.disabled=false}};
 </script></body></html>"""
 
-# PIN verification for software-mode drawer preview.
-import hashlib
+# Shared PIN guard; persistent lockout and isolated hardware diagnostic.
+import hashlib, math
 PIN_FILE = Path.home() / ".home-cash-pin"
+PIN_STATE = Path.home() / ".home-cash-pin-state.sqlite3"
 pin_guard = threading.Lock()
-pin_failures = 0
-pin_locked_until = 0
+with closing(connect(PIN_STATE)) as c,c:
+    c.execute("CREATE TABLE IF NOT EXISTS pin_state (id INTEGER PRIMARY KEY, failures INTEGER, locked_until REAL)")
+    c.execute("INSERT OR IGNORE INTO pin_state VALUES (1,0,0)")
+PIN_STATE.chmod(0o600)
 
-@app.post("/api/pin/verify")
-def verify_pin(request: Request, body: dict):
-    global pin_failures, pin_locked_until
+def check_pin(request, body):
     auth_origin(request)
-    if not SOFTWARE_TEST: raise HTTPException(403,"PIN preview is software test only")
-    with pin_guard:
-        now=time.monotonic()
-        if now<pin_locked_until: raise HTTPException(429,"Too many attempts. Wait five minutes.")
+    with pin_guard, closing(connect(PIN_STATE)) as c:
+        row=c.execute("SELECT failures,locked_until FROM pin_state WHERE id=1").fetchone()
+        now=time.time()
+        if now<row["locked_until"]:
+            raise HTTPException(429,"Locked. Try again in "+str(math.ceil(row["locked_until"]-now))+" seconds.")
         try:
             salt, expected = PIN_FILE.read_text().strip().split(":")
             salt=bytes.fromhex(salt)
@@ -577,11 +579,41 @@ def verify_pin(request: Request, body: dict):
             raise HTTPException(422,"Enter four digits")
         actual=hashlib.scrypt(pin.encode(),salt=salt,n=16384,r=8,p=1,dklen=32)
         if not hmac.compare_digest(actual,expected):
-            pin_failures+=1
-            if pin_failures>=5:
-                pin_locked_until=now+300
-                pin_failures=0
-                raise HTTPException(429,"Too many attempts. Wait five minutes.")
-            raise HTTPException(403,"Incorrect PIN")
-        pin_failures=0
-        return {"verified":True}
+            failures=row["failures"]+1
+            locked=now+300 if failures>=5 else 0
+            with c:
+                c.execute("UPDATE pin_state SET failures=?,locked_until=? WHERE id=1",(0 if locked else failures,locked))
+            raise HTTPException(429 if locked else 403,"Locked. Try again in 300 seconds." if locked else "Incorrect PIN")
+        with c:
+            c.execute("UPDATE pin_state SET failures=0,locked_until=0 WHERE id=1")
+
+@app.post("/api/pin/verify")
+def verify_pin(request: Request, body: dict):
+    if not SOFTWARE_TEST: raise HTTPException(403,"PIN preview is software test only")
+    check_pin(request,body)
+    return {"verified":True}
+
+@app.post("/api/drawer/diagnostic")
+def drawer_diagnostic(request: Request, body: dict):
+    if not SOFTWARE_TEST or os.environ.get("HOME_CASH_HARDWARE_DIAGNOSTIC")!="1":
+        raise HTTPException(403,"Hardware diagnostic disabled")
+    check_pin(request,body)
+    with owner_guard:
+        claim_owner(request)
+        if not drawer_lock.acquire(blocking=False):
+            raise HTTPException(409,"Drawer busy")
+    drawer_state.clear()
+    drawer_state.update(phase="opening",cycle_id=uuid.uuid4().hex)
+    try:
+        hardware_worker.submit(hardware_cycle)
+    except Exception:
+        drawer_lock.release()
+        raise
+    return dict(drawer_state)
+
+@app.get("/drawer-diagnostic",response_class=HTMLResponse)
+def drawer_diagnostic_page():
+    return """<!doctype html><html><meta name="viewport" content="width=device-width,initial-scale=1"><title>Drawer diagnostic</title><body style="font:18px system-ui;max-width:420px;margin:40px auto;padding:20px"><h1>Physical drawer test</h1><p>Empty drawer only. No balance or YNAB changes.</p><input id="pin" type="password" inputmode="numeric" maxlength="4" autocomplete="off" placeholder="Enter PIN" style="font:inherit;padding:14px;width:90%"><button id="b" style="display:block;background:#16803d;color:white;border:0;border-radius:12px;padding:18px;width:100%;font:inherit;margin-top:16px">Open drawer</button><p id="s" role="status"></p><script>
+const b=document.getElementById('b'),s=document.getElementById('s'),p=document.getElementById('pin'),client=crypto.randomUUID();
+b.onclick=async()=>{b.disabled=true;try{const pin=p.value;p.value='';const r=await fetch('/api/drawer/diagnostic',{method:'POST',headers:{'Content-Type':'application/json','X-Home-Cash-Client':client},body:JSON.stringify({pin})});const j=await r.json();if(!r.ok)throw Error(j.detail);for(let i=0;i<2100;i++){const q=await fetch('/api/drawer/test',{cache:'no-store'}),v=await q.json();if(v.cycle_id!==j.cycle_id)throw Error('Cycle changed');s.textContent=({opening:'Opening...',open:'Drawer open — close it now',complete:'Drawer closed — test passed',error:v.error})[v.phase]||v.phase;if(['complete','error'].includes(v.phase))return;await new Promise(r=>setTimeout(r,300))}throw Error('Timed out')}catch(e){s.textContent=e.message}finally{b.disabled=false}};
+</script></body></html>"""
