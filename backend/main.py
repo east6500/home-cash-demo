@@ -597,7 +597,9 @@ def verify_pin(request: Request, body: dict):
 def drawer_diagnostic(request: Request, body: dict):
     if not SOFTWARE_TEST or os.environ.get("HOME_CASH_HARDWARE_DIAGNOSTIC")!="1":
         raise HTTPException(403,"Hardware diagnostic disabled")
-    check_pin(request,body)
+    # PIN-free diagnostic is only available directly on the Pi, not via Caddy.
+    if not request.client or request.client.host not in ("127.0.0.1","::1") or request.headers.get("host")!="127.0.0.1:8000" or request.headers.get("x-forwarded-for") or request.headers.get("origin") or request.headers.get("x-home-cash-diagnostic")!="local":
+        raise HTTPException(403,"Run diagnostic from Pi terminal")
     with owner_guard:
         claim_owner(request)
         if not drawer_lock.acquire(blocking=False):
