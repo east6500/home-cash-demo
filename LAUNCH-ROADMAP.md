@@ -24,3 +24,8 @@ Checkpoint 030.6.27: Wi-Fi and cellular simulated withdrawals passed. Same Tails
 Do not enable live funds until essential authorization, accounting and recovery gates pass.
 
 - [ ] Offline wallet spending, receipts and child purchase drafts; durable local queue, unique IDs, server validation, conflict review and YNAB deduplication. Never allow offline drawer operations, held repayments or bank transfers. Keep offline safety lock for launch.
+
+## Children's earned income and custodial Roth IRA logbook
+- [ ] Both children: deposit source classification, separate earned-income entries for payments outside drawer, work and payment dates, payer/contact, work description, hours/rate, gross compensation, payment method, evidence references and notes.
+- [ ] Separate child investment allocation and parent match from eligible compensation; track actual contributions separately from planned allocations, tax year, quarterly totals, external IRA contributions, confirmation references and annual compensation/IRA limit checks. Do not automatically treat allowance, gifts or parent match as eligible compensation.
+- [ ] Design cash custody and YNAB accounting for reserved investment money before enabling transfers; link deposit and income record atomically by transaction ID, preserve pending recovery, prevent duplicates, append corrections and export annual CSV records. No automatic brokerage transfer. Include tax eligibility review and backup/restore tests.
